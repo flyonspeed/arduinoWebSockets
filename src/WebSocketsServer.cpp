@@ -624,12 +624,14 @@ bool WebSocketsServerCore::clientIsConnected(WSclient_t * client) {
         }
     }
 
-    if(client->tcp) {
-        // do cleanup
-        DEBUG_WEBSOCKETS("[WS-Server][%d] client list cleanup.\n", client->num);
-        clientDisconnect(client);
-    }
-
+    // Removed: a second `if(client->tcp) { clientDisconnect(client); }` block.
+    // clientDisconnect() always sets tcp = NULL and status = WSC_NOT_CONNECTED
+    // together, so reaching this point with tcp non-NULL and status NOT_CONNECTED
+    // implies external corruption (heap or socket-handle freed by another path).
+    // Calling clientDisconnect() on that state triggered a use-after-free /
+    // heap-poisoning panic in NetworkClient destructor → close(fd) → free().
+    // See flyonspeed/OnSpeed-Gen3 coredump analysis (Apr 2026), upstream issue
+    // Links2004/arduinoWebSockets#750, and proposed upstream PR.
     return false;
 }
 #if (WEBSOCKETS_NETWORK_TYPE != NETWORK_ESP8266_ASYNC)
