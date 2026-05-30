@@ -83,7 +83,33 @@ WebSocketsServer::~WebSocketsServer() {
 /**
  * called to initialize the Websocket server
  */
+// OnSpeed fork: lock/unlock _clients[] iteration vs mutation.
+// Uses a RECURSIVE mutex because broadcast iteration can call into
+// sendFrame → clientIsConnected → clientDisconnect, which itself
+// takes the lock.  Non-recursive would deadlock there.
+#if (WEBSOCKETS_NETWORK_TYPE == NETWORK_ESP32) || \
+    (WEBSOCKETS_NETWORK_TYPE == NETWORK_ESP32_ETH)
+void WebSocketsServerCore::lockClients() {
+    if(_clientsMutex == nullptr) return;
+    xSemaphoreTakeRecursive(_clientsMutex, portMAX_DELAY);
+}
+void WebSocketsServerCore::unlockClients() {
+    if(_clientsMutex == nullptr) return;
+    xSemaphoreGiveRecursive(_clientsMutex);
+}
+#endif
+
 void WebSocketsServerCore::begin(void) {
+    // OnSpeed fork: create the _clients[] recursive mutex.  Done here
+    // in begin() (not the constructor) so it works for static-init
+    // instances — FreeRTOS isn't ready until after startup.
+#if (WEBSOCKETS_NETWORK_TYPE == NETWORK_ESP32) || \
+    (WEBSOCKETS_NETWORK_TYPE == NETWORK_ESP32_ETH)
+    if(_clientsMutex == nullptr) {
+        _clientsMutex = xSemaphoreCreateRecursiveMutex();
+    }
+#endif
+
     // adjust clients storage:
     // _clients[i]'s constructor are already called,
     // all its members are initialized to their default value,
@@ -206,6 +232,11 @@ bool WebSocketsServerCore::broadcastTXT(uint8_t * payload, size_t length, bool h
         length = strlen((const char *)payload);
     }
 
+    // OnSpeed fork: serialize iteration vs clientDisconnect from
+    // other tasks (issue #597).  Hold time is bounded by the inner
+    // sendFrame work — a few ms worst case under TCP back-pressure,
+    // typically sub-millisecond.
+    lockClients();
     for(uint8_t i = 0; i < WEBSOCKETS_SERVER_CLIENT_MAX; i++) {
         client = &_clients[i];
         if(clientIsConnected(client)) {
@@ -215,6 +246,7 @@ bool WebSocketsServerCore::broadcastTXT(uint8_t * payload, size_t length, bool h
         }
         WEBSOCKETS_YIELD();
     }
+    unlockClients();
     return ret;
 }
 
@@ -267,6 +299,7 @@ bool WebSocketsServerCore::sendBIN(uint8_t num, const uint8_t * payload, size_t 
 bool WebSocketsServerCore::broadcastBIN(uint8_t * payload, size_t length, bool headerToPayload) {
     WSclient_t * client;
     bool ret = true;
+    lockClients();   // OnSpeed fork: serialize vs clientDisconnect (issue #597)
     for(uint8_t i = 0; i < WEBSOCKETS_SERVER_CLIENT_MAX; i++) {
         client = &_clients[i];
         if(clientIsConnected(client)) {
@@ -276,6 +309,7 @@ bool WebSocketsServerCore::broadcastBIN(uint8_t * payload, size_t length, bool h
         }
         WEBSOCKETS_YIELD();
     }
+    unlockClients();
     return ret;
 }
 
@@ -314,6 +348,7 @@ bool WebSocketsServerCore::sendPing(uint8_t num, String & payload) {
 bool WebSocketsServerCore::broadcastPing(uint8_t * payload, size_t length) {
     WSclient_t * client;
     bool ret = true;
+    lockClients();   // OnSpeed fork: serialize vs clientDisconnect (issue #597)
     for(uint8_t i = 0; i < WEBSOCKETS_SERVER_CLIENT_MAX; i++) {
         client = &_clients[i];
         if(clientIsConnected(client)) {
@@ -323,6 +358,7 @@ bool WebSocketsServerCore::broadcastPing(uint8_t * payload, size_t length) {
         }
         WEBSOCKETS_YIELD();
     }
+    unlockClients();
     return ret;
 }
 
@@ -439,6 +475,9 @@ IPAddress WebSocketsServerCore::remoteIP(uint8_t num) {
  */
 WSclient_t * WebSocketsServerCore::newClient(WEBSOCKETS_NETWORK_CLASS * TCPclient) {
     WSclient_t * client;
+    // OnSpeed fork: serialize slot assignment vs broadcasts and
+    // disconnects from other tasks (issue #597).  Recursive — safe.
+    lockClients();
     // search free list entry for client
     for(uint8_t i = 0; i < WEBSOCKETS_SERVER_CLIENT_MAX; i++) {
         client = &_clients[i];
@@ -495,10 +534,12 @@ WSclient_t * WebSocketsServerCore::newClient(WEBSOCKETS_NETWORK_CLASS * TCPclien
             client->lastPing               = millis();
             client->pongReceived           = false;
 
+            unlockClients();   // OnSpeed fork: pair with lockClients() at entry
             return client;
             break;
         }
     }
+    unlockClients();           // OnSpeed fork: pair with lockClients() at entry
     return nullptr;
 }
 
@@ -567,6 +608,10 @@ void WebSocketsServerCore::dropNativeClient(WSclient_t * client) {
  * @param client WSclient_t *  ptr to the client struct
  */
 void WebSocketsServerCore::clientDisconnect(WSclient_t * client) {
+    // OnSpeed fork: serialize with broadcast iterators (issue #597).
+    // Recursive mutex — safe to re-enter from a broadcast that
+    // already holds it.
+    lockClients();
 #if (WEBSOCKETS_NETWORK_TYPE == NETWORK_ESP8266) || (WEBSOCKETS_NETWORK_TYPE == NETWORK_ESP32) || (WEBSOCKETS_NETWORK_TYPE == NETWORK_RP2040)
     if(client->isSSL && client->ssl) {
         if(client->ssl->connected()) {
@@ -599,6 +644,7 @@ void WebSocketsServerCore::clientDisconnect(WSclient_t * client) {
     DEBUG_WEBSOCKETS("[WS-Server][%d] client disconnected.\n", client->num);
 
     runCbEvent(client->num, WStype_DISCONNECTED, NULL, 0);
+    unlockClients();   // OnSpeed fork: pair with lockClients() at fn entry.
 }
 
 /**
@@ -696,6 +742,10 @@ void WebSocketsServer::handleNewClients(void) {
  */
 void WebSocketsServerCore::handleClientData(void) {
     WSclient_t * client;
+    // OnSpeed fork: serialize vs broadcast / clientDisconnect from
+    // other tasks (issue #597).  Recursive mutex — inner calls into
+    // clientDisconnect re-take it safely.
+    lockClients();
     for(uint8_t i = 0; i < WEBSOCKETS_SERVER_CLIENT_MAX; i++) {
         client = &_clients[i];
         if(clientIsConnected(client)) {
@@ -722,6 +772,7 @@ void WebSocketsServerCore::handleClientData(void) {
         }
         WEBSOCKETS_YIELD();
     }
+    unlockClients();
 }
 #endif
 

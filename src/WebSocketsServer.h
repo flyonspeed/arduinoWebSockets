@@ -27,6 +27,14 @@
 
 #include "WebSockets.h"
 
+// OnSpeed fork: FreeRTOS mutex for _clients[] protection on ESP32.
+// Gated on the same NETWORK_ESP32 macro the rest of this file uses.
+#if (WEBSOCKETS_NETWORK_TYPE == NETWORK_ESP32) || \
+    (WEBSOCKETS_NETWORK_TYPE == NETWORK_ESP32_ETH)
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#endif
+
 #ifndef WEBSOCKETS_SERVER_CLIENT_MAX
 #define WEBSOCKETS_SERVER_CLIENT_MAX (5)
 #endif
@@ -108,6 +116,29 @@ class WebSocketsServerCore : protected WebSockets {
     size_t _mandatoryHttpHeaderCount;
 
     WSclient_t _clients[WEBSOCKETS_SERVER_CLIENT_MAX];
+
+    // OnSpeed fork addition: mutex serializing concurrent access to
+    // _clients[].  Without this, broadcastBIN/broadcastTXT iterations
+    // can dereference client->tcp while clientDisconnect (on another
+    // task) frees it, causing NULL-deref or heap-poisoning crashes.
+    // See issue #597 in the OnSpeed-Gen3 tracker.
+    //
+    // The mutex is lazily created in begin() so it works regardless of
+    // whether this class is instantiated as a static (before FreeRTOS
+    // is up) or on the heap.  We use Arduino-supplied FreeRTOS — on
+    // ESP32 / ESP8266 / RP2040 with FreeRTOS the type is
+    // SemaphoreHandle_t; on platforms without FreeRTOS the lock is a
+    // no-op (no second task to race with).
+#if (WEBSOCKETS_NETWORK_TYPE == NETWORK_ESP32) || \
+    (WEBSOCKETS_NETWORK_TYPE == NETWORK_ESP32_ETH)
+    SemaphoreHandle_t _clientsMutex = nullptr;
+    void lockClients();
+    void unlockClients();
+#else
+    // Single-threaded targets: lock is a no-op.
+    inline void lockClients() {}
+    inline void unlockClients() {}
+#endif
 
     WebSocketServerEvent _cbEvent;
     WebSocketServerHttpHeaderValFunc _httpHeaderValidationFunc;
